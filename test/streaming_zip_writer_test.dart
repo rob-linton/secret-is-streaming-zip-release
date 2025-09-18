@@ -169,7 +169,7 @@ void main() {
       await writer.finalize();
 
       // Second finalize should throw
-      expect(() async => await writer.finalize(), throwsA(isA<StateError>()));
+      await expectLater(() => writer.finalize(), throwsA(isA<StateError>()));
     });
 
     test('handles binary data correctly', () async {
