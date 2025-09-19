@@ -2,6 +2,7 @@ import 'dart:io';
 import 'dart:typed_data';
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
+import 'debug_config.dart';
 
 /// StreamingZipWriter provides memory-efficient ZIP archive creation
 /// for handling large files up to 10GB without loading entire archive in memory.
@@ -57,7 +58,7 @@ class StreamingZipWriter {
     final fileSize = await sourceFile.length();
     final modTime = await sourceFile.lastModified();
     
-    print('DEBUG: StreamingZipWriter adding file: $entryName (${fileSize} bytes)');
+    DebugConfig.log('StreamingZipWriter adding file: $entryName (${fileSize} bytes)');
     
     // Write local file header
     final localHeaderOffset = _currentOffset;
@@ -88,7 +89,7 @@ class StreamingZipWriter {
       modificationTime: modTime,
     ));
     
-    print('DEBUG: File added successfully, current offset: $_currentOffset');
+    DebugConfig.log('File added successfully, current offset: $_currentOffset');
   }
   
   /// Add a file from memory (for small files like envelope and manifest)
@@ -97,7 +98,7 @@ class StreamingZipWriter {
       throw StateError('Cannot add files after finalizing the archive');
     }
     
-    print('DEBUG: StreamingZipWriter adding bytes: $entryName (${data.length} bytes)');
+    DebugConfig.log('StreamingZipWriter adding bytes: $entryName (${data.length} bytes)');
     
     // Write local file header
     final localHeaderOffset = _currentOffset;
@@ -132,7 +133,7 @@ class StreamingZipWriter {
       return;
     }
     
-    print('DEBUG: Finalizing ZIP with ${_centralDirectory.length} entries');
+    DebugConfig.log('Finalizing ZIP with ${_centralDirectory.length} entries');
     
     final centralDirOffset = _currentOffset;
     
@@ -153,7 +154,7 @@ class StreamingZipWriter {
     await _outputFile.close();
     _isFinalized = true;
     
-    print('DEBUG: ZIP finalized, total size: $_currentOffset bytes');
+    DebugConfig.log('ZIP finalized, total size: $_currentOffset bytes');
   }
   
   /// Write local file header (ZIP format)
