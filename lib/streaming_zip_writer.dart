@@ -134,7 +134,7 @@ class StreamingZipWriter {
   /// Finalize the ZIP archive by writing central directory
   Future<void> finalize() async {
     if (_isFinalized) {
-      return;
+      throw StateError('Archive has already been finalized');
     }
 
     DebugConfig.log('Finalizing ZIP with ${_centralDirectory.length} entries');
