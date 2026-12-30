@@ -22,6 +22,7 @@ The writer conservatively caps the whole archive below the 32-bit sentinel and t
 ## Failure behavior
 
 - A write to a new output path uses exclusive file creation. A second initialization or concurrent write raises a state error.
+- The writer resolves input links before comparing the file with the output. A link to a separate regular file works. A link back to the archive is rejected before an entry header is written. This check assumes a stable source directory.
 - Duplicate names, invalid relative paths, unrepresentable entries and input size changes cause the writer to discard partial output. A changed file that retains its byte length cannot be detected reliably. Use a stable source or a snapshot.
 - Keep the output directory under your control. The file is visible before finalization, and a process crash can leave an incomplete archive. For atomic publication, write a new file in a private staging directory on the same filesystem and rename it after success.
 - CRC32 catches accidental corruption. Applications requiring authentication must provide it separately.

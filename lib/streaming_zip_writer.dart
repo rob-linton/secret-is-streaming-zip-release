@@ -1,5 +1,5 @@
 // Copyright (c) 2025 PublicKeyServer Contributors. See LICENSE.
-// Modified for standalone Dart use, classic ZIP limits and output cleanup.
+// Modified for standalone Dart use, classic ZIP limits, input checks and cleanup.
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -50,11 +50,16 @@ class StreamingZipWriter {
   /// Copy a regular file in chunks. Keep its contents stable until completion.
   Future<void> addFile(String entryName, File sourceFile) => _write(() async {
     final stat = await sourceFile.stat();
-    if (stat.type != FileSystemEntityType.file ||
-        await FileSystemEntity.identical(outputPath, sourceFile.path)) {
+    if (stat.type != FileSystemEntityType.file) {
       throw ArgumentError('A separate, readable source file is required');
     }
-    await _add(entryName, stat.size, stat.modified, sourceFile.openRead);
+    // Comparing a link itself misses aliases of the output. Open the same
+    // resolved path that we checked, before writing any entry bytes.
+    final resolved = File(await sourceFile.resolveSymbolicLinks());
+    if (await FileSystemEntity.identical(outputPath, resolved.path)) {
+      throw ArgumentError('A separate, readable source file is required');
+    }
+    await _add(entryName, stat.size, stat.modified, resolved.openRead);
   });
 
   /// Store small in-memory data. Keep [data] unchanged until this completes.

@@ -65,6 +65,8 @@ The [test suite](test) includes disk and memory round trips, Unicode names, writ
 
 Rob Linton originally developed this writer as part of the Secret.is application. The standalone edition preserves the [six original writer and test revisions](docs/design.md#source-history) from September and October 2025. The Dart-only package, size checks, lifecycle changes, example and measurements were added later.
 
-Copyright © 2025 PublicKeyServer Contributors. Distributed under the original [PublicKeyServer Non-Monetization Open Source License](LICENSE). The license restricts monetization and requires attribution, change notices and redistribution under the same terms.
+Copyright © 2025 PublicKeyServer Contributors. Distributed under the original [PublicKeyServer Non-Monetization Open Source License](LICENSE). The license restricts monetization and requires attribution, change notices and redistribution under the same terms. See [sections 3–5](LICENSE#L46-L82) before distributing a modified copy. The standalone writer and its adapted tests carry change notices.
 
 This is a **source-available** release maintained by Rob Linton. Reuse is subject to the original licence above. The [design notes](docs/design.md) record the changes made for standalone use and the limits of the memory measurements.
+
+See the [security policy](SECURITY.md) for safe use and private reporting.

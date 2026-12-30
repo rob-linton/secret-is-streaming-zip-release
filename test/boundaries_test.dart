@@ -1,3 +1,4 @@
+// Added standalone regression tests for source aliases, cleanup and Unicode.
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -109,6 +110,72 @@ void main() {
       await expectLater(writer.addFile('loop', output), throwsArgumentError);
       expect(await output.exists(), isFalse);
     });
+
+    test(
+      'rejects a symbolic link to the archive itself',
+      () async {
+        await writer.initialize();
+        await writer.addFileFromBytes('first', Uint8List(16));
+        final alias = Link('${dir.path}/alias.zip');
+        await alias.create(output.path);
+        await expectLater(
+          writer.addFile('loop', File(alias.path)),
+          throwsArgumentError,
+        );
+        expect(await output.exists(), isFalse);
+      },
+      skip: Platform.isWindows
+          ? 'Creating links can require elevated privileges on Windows'
+          : false,
+    );
+
+    test(
+      'streams a symbolic link to a separate regular file',
+      () async {
+        final source = File('${dir.path}/actual.txt');
+        await source.writeAsString('payload');
+        final alias = Link('${dir.path}/alias.txt');
+        await alias.create(source.path);
+        await writer.initialize();
+        await writer.addFile('ok', File(alias.path));
+        await writer.finalize();
+        final archive = ZipDecoder().decodeBytes(
+          await output.readAsBytes(),
+          verify: true,
+        );
+        expect(archive.files.single.content, utf8.encode('payload'));
+      },
+      skip: Platform.isWindows
+          ? 'Creating links can require elevated privileges on Windows'
+          : false,
+    );
+
+    test(
+      'a missing input discards earlier entries and closes the writer',
+      () async {
+        await writer.initialize();
+        await writer.addFileFromBytes('first', Uint8List(16));
+        await expectLater(
+          writer.addFile('absent', File('${dir.path}/missing')),
+          throwsArgumentError,
+        );
+        expect(await output.exists(), isFalse);
+        await expectLater(writer.finalize(), throwsStateError);
+      },
+    );
+
+    test(
+      'rejects unpaired surrogates instead of changing the entry name',
+      () async {
+        await writer.initialize();
+        final name = String.fromCharCodes([0x61, 0xd800]);
+        await expectLater(
+          writer.addFileFromBytes(name, Uint8List(0)),
+          throwsArgumentError,
+        );
+        expect(await output.exists(), isFalse);
+      },
+    );
 
     test('preserves UTF-8 names in both headers', () async {
       await writer.initialize();
