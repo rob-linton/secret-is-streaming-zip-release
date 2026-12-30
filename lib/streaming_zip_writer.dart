@@ -1,166 +1,175 @@
+// Copyright (c) 2025 PublicKeyServer Contributors. See LICENSE.
+// Modified for standalone Dart use, classic ZIP limits and output cleanup.
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
-import 'dart:convert';
-import 'package:flutter/foundation.dart';
-import 'debug_config.dart';
 
-/// StreamingZipWriter provides memory-efficient ZIP archive creation
-/// for handling large files up to 10GB without loading entire archive in memory.
+import 'src/zip_layout.dart';
+
+/// A sequential, disk-backed writer for uncompressed classic ZIP archives.
 ///
-/// This service is critical for pack operations with large files, ensuring
-/// memory usage stays below 100MB even when creating 10GB packages.
-///
-/// WARNING: This service is only available on native platforms.
-/// Web platform must use traditional in-memory approach limited to 100MB.
+/// Pass a new output path to [initialize]. Await each call before the next.
+/// Use [finalize] to complete the archive or [abort] to discard partial output.
 class StreamingZipWriter {
   final String outputPath;
   late RandomAccessFile _outputFile;
-  final List<_CentralDirectoryEntry> _centralDirectory = [];
+  final _centralDirectory = <_CentralDirectoryEntry>[];
+  final _names = <String>{};
   int _currentOffset = 0;
-  bool _isFinalized = false;
+  int _directoryBytes = 0;
+  bool _busy = false;
+  bool _started = false;
+  bool _open = false;
 
-  // ZIP format constants
-  static const int _localFileHeaderSignature = 0x04034b50;
-  static const int _centralFileHeaderSignature = 0x02014b50;
-  static const int _endOfCentralDirSignature = 0x06054b50;
-  static const int _dataDescriptorSignature = 0x08074b50;
+  static const _localFileHeaderSignature = 0x04034b50;
+  static const _centralFileHeaderSignature = 0x02014b50;
+  static const _endOfCentralDirSignature = 0x06054b50;
+  static const _dataDescriptorSignature = 0x08074b50;
+  // Bit 3 indicates a trailing data descriptor. Bit 11 declares UTF-8.
+  static const _flags = 0x0808;
 
-  // Buffer size for streaming operations (10MB for optimal performance)
-  static const int _bufferSize = 10 * 1024 * 1024;
+  StreamingZipWriter(String outputPath)
+    : outputPath = File(outputPath).absolute.path;
 
-  StreamingZipWriter(this.outputPath);
-
-  /// Initialize the ZIP file for writing
+  /// Create a new output file. Existing files are never overwritten.
   Future<void> initialize() async {
-    if (kIsWeb) {
-      throw UnsupportedError('StreamingZipWriter is not supported on web platform');
-    }
-
-    // Create parent directory if it doesn't exist
+    if (_started) throw StateError('Writer already initialized');
+    _started = true;
     final file = File(outputPath);
-    final parentDir = file.parent;
-    if (!await parentDir.exists()) {
-      await parentDir.create(recursive: true);
+    await file.parent.create(recursive: true);
+    await file.create(exclusive: true);
+    try {
+      _outputFile = await file.open(mode: FileMode.writeOnly);
+      _open = true;
+    } catch (_) {
+      await file.delete();
+      rethrow;
     }
-
-    // Open file for writing
-    _outputFile = await file.open(mode: FileMode.write);
-    _currentOffset = 0;
   }
 
-  /// Add a file to the ZIP archive by streaming from disk
-  /// This method never loads the entire file into memory
-  Future<void> addFile(String entryName, File sourceFile) async {
-    if (_isFinalized) {
-      throw StateError('Cannot add files after finalizing the archive');
+  /// Copy a regular file in chunks. Keep its contents stable until completion.
+  Future<void> addFile(String entryName, File sourceFile) => _write(() async {
+    final stat = await sourceFile.stat();
+    if (stat.type != FileSystemEntityType.file ||
+        await FileSystemEntity.identical(outputPath, sourceFile.path)) {
+      throw ArgumentError('A separate, readable source file is required');
     }
+    await _add(entryName, stat.size, stat.modified, sourceFile.openRead);
+  });
 
-    final fileSize = await sourceFile.length();
-    final modTime = await sourceFile.lastModified();
+  /// Store small in-memory data. Keep [data] unchanged until this completes.
+  Future<void> addFileFromBytes(String entryName, Uint8List data) => _write(
+    () =>
+        _add(entryName, data.length, DateTime.now(), () => Stream.value(data)),
+  );
 
-    DebugConfig.log('StreamingZipWriter adding file: $entryName ($fileSize bytes)');
+  Future<void> _add(
+    String name,
+    int length,
+    DateTime modTime,
+    Stream<List<int>> Function() open,
+  ) async {
+    if (name.contains('\\') ||
+        name.contains(':') ||
+        name.contains('\x00') ||
+        name.split('/').any((s) => s.isEmpty || s == '.' || s == '..')) {
+      throw ArgumentError('Entry names must be relative file paths using /');
+    }
+    final nameBytes = utf8.encode(name);
+    if (utf8.decode(nameBytes) != name || !_names.add(name)) {
+      throw ArgumentError('Entry names must be distinct and valid Unicode');
+    }
+    ZipLayout.checkAddition(
+      localBytes: _currentOffset,
+      directoryBytes: _directoryBytes,
+      entries: _centralDirectory.length,
+      nameBytes: nameBytes.length,
+      payloadBytes: length,
+    );
 
-    // Write local file header
     final localHeaderOffset = _currentOffset;
-    await _writeLocalFileHeader(entryName, fileSize, modTime);
-
-    // Stream file content with CRC32 calculation
-    final crc32 = Crc32();
-    int compressedSize = 0;
-
-    final inputStream = sourceFile.openRead();
-    await for (final chunk in inputStream) {
+    await _writeLocalFileHeader(nameBytes, modTime);
+    final crc = Crc32();
+    var copied = 0;
+    await for (final chunk in open()) {
+      copied += chunk.length;
+      if (copied > length) throw StateError('Source grew while reading');
+      crc.update(chunk);
       await _outputFile.writeFrom(chunk);
-      crc32.update(chunk);
-      compressedSize += chunk.length;
       _currentOffset += chunk.length;
     }
+    if (copied != length) throw StateError('Source shrank while reading');
 
-    // Write data descriptor (for streaming mode)
-    await _writeDataDescriptor(crc32.value, compressedSize, fileSize);
-
-    // Store entry for central directory
+    await _writeDataDescriptor(crc.value, length, length);
+    _directoryBytes += ZipLayout.directoryHeader + nameBytes.length;
     _centralDirectory.add(
       _CentralDirectoryEntry(
-        name: entryName,
-        crc32: crc32.value,
-        compressedSize: compressedSize,
-        uncompressedSize: fileSize,
-        localHeaderOffset: localHeaderOffset,
-        modificationTime: modTime,
-      ),
-    );
-
-    DebugConfig.log('File added successfully, current offset: $_currentOffset');
-  }
-
-  /// Add a file from memory (for small files like envelope and manifest)
-  Future<void> addFileFromBytes(String entryName, Uint8List data) async {
-    if (_isFinalized) {
-      throw StateError('Cannot add files after finalizing the archive');
-    }
-
-    DebugConfig.log('StreamingZipWriter adding bytes: $entryName (${data.length} bytes)');
-
-    // Write local file header
-    final localHeaderOffset = _currentOffset;
-    final modTime = DateTime.now();
-    await _writeLocalFileHeader(entryName, data.length, modTime);
-
-    // Write file content
-    await _outputFile.writeFrom(data);
-    _currentOffset += data.length;
-
-    // Calculate CRC32
-    final crc32 = Crc32();
-    crc32.update(data);
-
-    // Write data descriptor
-    await _writeDataDescriptor(crc32.value, data.length, data.length);
-
-    // Store entry for central directory
-    _centralDirectory.add(
-      _CentralDirectoryEntry(
-        name: entryName,
-        crc32: crc32.value,
-        compressedSize: data.length,
-        uncompressedSize: data.length,
+        name: name,
+        crc32: crc.value,
+        compressedSize: length,
+        uncompressedSize: length,
         localHeaderOffset: localHeaderOffset,
         modificationTime: modTime,
       ),
     );
   }
 
-  /// Finalize the ZIP archive by writing central directory
-  Future<void> finalize() async {
-    if (_isFinalized) {
-      throw StateError('Archive has already been finalized');
-    }
-
-    DebugConfig.log('Finalizing ZIP with ${_centralDirectory.length} entries');
-
-    final centralDirOffset = _currentOffset;
-
-    // Write central directory entries
+  /// Complete the central directory and close the output.
+  Future<void> finalize() => _write(() async {
+    final offset = _currentOffset;
     for (final entry in _centralDirectory) {
       await _writeCentralDirectoryEntry(entry);
     }
-
-    final centralDirSize = _currentOffset - centralDirOffset;
-
-    // Write end of central directory record
-    await _writeEndOfCentralDirectory(_centralDirectory.length, centralDirSize, centralDirOffset);
-
+    assert(_currentOffset - offset == _directoryBytes);
+    await _writeEndOfCentralDirectory(
+      _centralDirectory.length,
+      _directoryBytes,
+      offset,
+    );
     await _outputFile.close();
-    _isFinalized = true;
+    _open = false;
+    _releaseMetadata();
+  });
 
-    DebugConfig.log('ZIP finalized, total size: $_currentOffset bytes');
+  /// Discard partial output. Safe to call after completion or a failed write.
+  Future<void> abort() async {
+    if (_busy) throw StateError('Await the current operation first');
+    if (_open) await _discard();
+  }
+
+  Future<void> _write(Future<void> Function() action) async {
+    if (!_open || _busy) throw StateError('Writer must be open and idle');
+    _busy = true;
+    try {
+      await action();
+    } catch (_) {
+      await _discard();
+      rethrow;
+    } finally {
+      _busy = false;
+    }
+  }
+
+  Future<void> _discard() async {
+    _open = false;
+    _releaseMetadata();
+    try {
+      await _outputFile.close();
+    } finally {
+      await File(outputPath).delete();
+    }
+  }
+
+  void _releaseMetadata() {
+    _names.clear();
+    _centralDirectory.clear();
   }
 
   /// Write local file header (ZIP format)
-  Future<void> _writeLocalFileHeader(String fileName, int fileSize, DateTime modTime) async {
-    final nameBytes = utf8.encode(fileName);
-
+  Future<void> _writeLocalFileHeader(
+    Uint8List nameBytes,
+    DateTime modTime,
+  ) async {
     final buffer = BytesBuilder();
 
     // Local file header signature
@@ -170,7 +179,7 @@ class StreamingZipWriter {
     buffer.add(_uint16ToBytes(20));
 
     // General purpose bit flag (bit 3 set for data descriptor)
-    buffer.add(_uint16ToBytes(0x0008));
+    buffer.add(_uint16ToBytes(_flags));
 
     // Compression method (0 = stored, no compression)
     buffer.add(_uint16ToBytes(0));
@@ -204,7 +213,11 @@ class StreamingZipWriter {
   }
 
   /// Write data descriptor (used in streaming mode)
-  Future<void> _writeDataDescriptor(int crc32, int compressedSize, int uncompressedSize) async {
+  Future<void> _writeDataDescriptor(
+    int crc32,
+    int compressedSize,
+    int uncompressedSize,
+  ) async {
     final buffer = BytesBuilder();
 
     // Data descriptor signature
@@ -240,7 +253,7 @@ class StreamingZipWriter {
     buffer.add(_uint16ToBytes(20));
 
     // General purpose bit flag
-    buffer.add(_uint16ToBytes(0x0008));
+    buffer.add(_uint16ToBytes(_flags));
 
     // Compression method (0 = stored)
     buffer.add(_uint16ToBytes(0));
@@ -289,7 +302,11 @@ class StreamingZipWriter {
   }
 
   /// Write end of central directory record
-  Future<void> _writeEndOfCentralDirectory(int numEntries, int centralDirSize, int centralDirOffset) async {
+  Future<void> _writeEndOfCentralDirectory(
+    int numEntries,
+    int centralDirSize,
+    int centralDirOffset,
+  ) async {
     final buffer = BytesBuilder();
 
     // End of central dir signature
@@ -339,8 +356,12 @@ class StreamingZipWriter {
   }
 
   _DosDateTime _toDosDateTime(DateTime dateTime) {
-    final date = ((dateTime.year - 1980) << 9) | (dateTime.month << 5) | dateTime.day;
-    final time = (dateTime.hour << 11) | (dateTime.minute << 5) | (dateTime.second ~/ 2);
+    if (dateTime.year < 1980) dateTime = DateTime(1980);
+    if (dateTime.year > 2107) dateTime = DateTime(2107, 12, 31, 23, 59, 58);
+    final date =
+        ((dateTime.year - 1980) << 9) | (dateTime.month << 5) | dateTime.day;
+    final time =
+        (dateTime.hour << 11) | (dateTime.minute << 5) | (dateTime.second ~/ 2);
     return _DosDateTime(date, time);
   }
 }
